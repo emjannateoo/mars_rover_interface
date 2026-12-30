@@ -1,0 +1,14 @@
+.pio/
+.vscode/
+.venv/
+__pycache__/
+*.py[cod]
+*.pt
+*.bin
+*.elf
+*.backup
+*.code-workspace
+wifi_local.h
+.env
+*.log
+*.aux

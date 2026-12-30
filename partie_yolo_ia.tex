@@ -1,0 +1,329 @@
+% Fragment LaTeX a integrer dans le rapport avec :
+% \input{partie_yolo_ia.tex}
+% Le document principal doit etre compile en UTF-8.
+
+\section{Intelligence artificielle et vision par ordinateur avec YOLO}
+\label{sec:ia-yolo}
+
+\subsection{Objectif du sous-systeme d'intelligence artificielle}
+
+Le sous-systeme d'intelligence artificielle du Mars Rover a pour fonction de
+transformer le flux video d'une camera en commandes de deplacement. Il permet
+au robot de detecter des objets, de selectionner une cible, d'estimer sa
+position relative, puis de s'orienter et de s'approcher de cette cible tout en
+respectant une distance de securite.
+
+Le traitement est realise sur l'ordinateur de controle, et non directement sur
+l'ESP32. Ce choix permet d'utiliser le reseau de neurones YOLO avec Python,
+Ultralytics et OpenCV, tout en reservant l'ESP32 aux fonctions temps reel de
+commande des moteurs, de lecture de la radiocommande et de gestion des
+securites.
+
+Les principales fonctionnalites sont les suivantes :
+\begin{itemize}
+    \item acquisition et affichage du flux video en temps reel ;
+    \item detection d'objets par un modele YOLO ;
+    \item filtrage des detections selon leur classe et leur confiance ;
+    \item affichage des boites englobantes, classes et scores de confiance ;
+    \item selection automatique de la cible principale ;
+    \item estimation de l'angle horizontal de la cible ;
+    \item estimation monoculaire de la distance cible--camera ;
+    \item rotation automatique vers la cible ;
+    \item approche avec ralentissement progressif ;
+    \item recul lorsqu'un objet est trop proche ;
+    \item arret en cas de perte de cible ou de perte de communication ;
+    \item alternance entre commande manuelle et mode autonome ;
+    \item surveillance des commandes et reponses de l'ESP32 dans l'interface.
+\end{itemize}
+
+\subsection{Architecture generale}
+
+La chaine de traitement est organisee en cinq blocs :
+\begin{enumerate}
+    \item la camera acquiert une image de $640\times480$ pixels ;
+    \item OpenCV prepare l'image et l'envoie periodiquement au modele YOLO ;
+    \item YOLO retourne les classes, les boites englobantes et les confiances ;
+    \item un moteur de decision calcule l'angle, la distance et le mouvement ;
+    \item la commande est transmise par USB serie a l'ESP32 a 115200 bauds.
+\end{enumerate}
+
+L'application de controle est developpee en Python avec PyQt5 pour l'interface,
+OpenCV pour la video, Ultralytics pour YOLO et PySerial pour la communication.
+Les traitements sont repartis entre plusieurs fils d'execution : un fil pour
+la capture video, un fil pour l'inference YOLO, un fil pour la reception serie
+et le fil principal pour l'interface graphique. Cette organisation evite que
+le calcul du reseau de neurones bloque l'affichage ou les commandes du robot.
+
+Des files de taille limitee sont utilisees entre les fils d'execution. La file
+d'affichage contient au maximum deux images et la file de detection une seule
+image. Lorsqu'une image devient ancienne, elle est remplacee par une image plus
+recente. La priorite est ainsi donnee a une faible latence plutot qu'au
+traitement de toutes les images capturees.
+
+\subsection{Modele YOLO et classes detectees}
+
+YOLO, acronyme de \emph{You Only Look Once}, est un detecteur d'objets en une
+etape. Pour chaque image, le reseau predit simultanement les boites englobantes,
+les classes et les scores de confiance. Cette approche est adaptee a la
+robotique mobile car elle permet une detection suffisamment rapide pour agir
+sur le mouvement du rover.
+
+L'application recherche d'abord un modele personnalise nomme
+\texttt{yolov8s-\allowbreak worldv2-\allowbreak objets.pt}. Ce modele est
+prevu pour quatre classes :
+\begin{center}
+\begin{tabular}{|c|l|l|}
+    \hline
+    Identifiant & Classe & Hauteur physique de reference \\
+    \hline
+    0 & Telephone & $0{,}15$ m \\
+    1 & Carte bancaire & $0{,}054$ m \\
+    2 & Cube & $0{,}05$ m \\
+    3 & Personne & $1{,}70$ m \\
+    \hline
+\end{tabular}
+\end{center}
+
+Si ce modele n'est pas disponible, le programme charge automatiquement
+\texttt{yolov8n.pt}. Dans ce mode de secours, seules les classes COCO
+\emph{person} et \emph{cell phone} sont conservees et traduites respectivement
+en ``Personne'' et ``Telephone''. Dans la version actuelle du
+projet, le fichier disponible est \texttt{yolov8n.pt} : la detection effective
+est donc limitee aux personnes et aux telephones tant que le modele personnalise
+n'est pas ajoute.
+
+L'inference utilise une taille d'entree de 640 pixels et un seuil minimal de
+confiance de $0{,}25$. Une detection $d_i$ est acceptee lorsque
+\begin{equation}
+    C_i \geq 0{,}25,
+\end{equation}
+ou $C_i$ est le score de confiance fourni par YOLO. Le filtrage des classes est
+realise directement pendant l'inference, ce qui evite de traiter des objets qui
+ne sont pas utiles a la mission.
+
+La detection est lancee toutes les $0{,}2$ s, soit une frequence maximale
+d'environ 5 Hz. Le flux video reste affiche a une frequence plus elevee : la
+derniere liste de detections connue est superposee aux images recentes.
+
+\subsection{Representation d'une detection}
+
+Chaque objet detecte est represente par :
+\begin{itemize}
+    \item une boite englobante $(x_1,y_1,x_2,y_2)$ ;
+    \item un identifiant de classe ;
+    \item un nom de classe ;
+    \item un score de confiance ;
+    \item une couleur d'affichage propre a la classe.
+\end{itemize}
+
+L'interface dessine la boite englobante et affiche le nom de la classe ainsi
+que la confiance en pourcentage. Pour la cible active, elle ajoute l'angle et
+la distance estimee, epaissit la boite et trace une ligne entre le centre de
+l'image et le centre de la cible. Deux lignes verticales representent la zone
+centrale autorisee.
+
+\subsection{Selection de la cible}
+
+Lorsque plusieurs objets sont detectes, le rover selectionne l'objet dont la
+boite englobante possede la plus grande surface. Pour une detection $i$, cette
+surface est calculee par
+\begin{equation}
+    A_i=(x_{2,i}-x_{1,i})(y_{2,i}-y_{1,i}).
+\end{equation}
+La cible choisie est donc
+\begin{equation}
+    i^*=\arg\max_i A_i.
+\end{equation}
+
+Ce critere favorise generalement l'objet le plus proche ou le plus visible. Il
+est simple et rapide, mais il ne realise pas d'identification persistante : si
+deux objets ont des tailles proches, la cible peut changer d'une inference a
+l'autre.
+
+\subsection{Estimation de l'angle horizontal}
+
+Le programme utilise le modele de camera stenope. Pour une largeur d'image
+$W$ et un champ de vision horizontal $\alpha$, la distance focale equivalente
+en pixels est
+\begin{equation}
+    f_x=\frac{W}{2\tan(\alpha/2)}.
+\end{equation}
+
+Dans l'implementation, $W=640$ pixels et $\alpha=60^\circ$. La coordonnee
+horizontale du centre de la cible vaut
+\begin{equation}
+    x_c=\frac{x_1+x_2}{2}.
+\end{equation}
+L'angle relatif entre l'axe optique et la cible est alors estime par
+\begin{equation}
+    \theta=\arctan\left(\frac{x_c-W/2}{f_x}\right).
+\end{equation}
+
+Une tolerance angulaire de $\pm4^\circ$ definit la zone centrale. Si
+$\theta<-4^\circ$, le robot tourne a gauche. Si $\theta>4^\circ$, il tourne a
+droite. Dans cette zone, la cible est consideree comme alignee et le rover peut
+commencer son approche.
+
+\subsection{Estimation monoculaire de la distance}
+
+La distance est estimee a partir de la hauteur apparente de l'objet. Le champ
+de vision vertical est deduit du champ horizontal et du rapport d'image :
+\begin{equation}
+    \beta=2\arctan\left[
+        \tan(\alpha/2)\frac{H_{\mathrm{image}}}{W_{\mathrm{image}}}
+    \right].
+\end{equation}
+La focale verticale equivalente est ensuite
+\begin{equation}
+    f_y=\frac{H_{\mathrm{image}}}{2\tan(\beta/2)}.
+\end{equation}
+
+Si $H_o$ est la hauteur physique moyenne de la classe et $h_p=y_2-y_1$ sa
+hauteur mesuree en pixels, la distance est calculee par
+\begin{equation}
+    D=\frac{H_o f_y}{h_p}.
+\end{equation}
+
+Cette methode ne necessite qu'une seule camera. Elle reste cependant une
+approximation, car elle suppose que la hauteur reelle de l'objet est connue,
+que l'objet est approximativement vertical et que la camera est correctement
+calibree. Les valeurs de hauteur du tableau precedent doivent donc etre
+adaptees aux objets utilises pendant les essais.
+
+\subsection{Algorithme de poursuite autonome}
+
+Le moteur de decision fonctionne uniquement lorsque le mode automatique est
+active. Il applique les regles suivantes dans leur ordre de priorite :
+\begin{enumerate}
+    \item si aucune cible n'est detectee pendant $0{,}5$ s, arreter le rover ;
+    \item si la cible est a moins de $1{,}50$ m, reculer lentement ;
+    \item si elle se trouve entre $1{,}50$ m et $1{,}60$ m, s'arreter ;
+    \item si elle est trop a gauche, tourner a gauche ;
+    \item si elle est trop a droite, tourner a droite ;
+    \item si elle est centree et suffisamment loin, avancer vers elle ;
+    \item si la distance ne peut pas etre estimee, rester a l'arret.
+\end{enumerate}
+
+La consigne nominale est fixee a $1{,}50$ m, avec une tolerance de $0{,}10$ m.
+Cette distance est aussi imposee comme distance minimale de securite. Lors de
+l'approche, la vitesse diminue lineairement sur les derniers $0{,}50$ m. En
+notant $D_a=1{,}60$ m la limite d'approche, le rapport de ralentissement vaut
+\begin{equation}
+    r=\min\left(1,\max\left(0,\frac{D-D_a}{0{,}50}\right)\right).
+\end{equation}
+La vitesse d'avance appliquee est
+\begin{equation}
+    v_y=0{,}05+(0{,}18-0{,}05)r.
+\end{equation}
+Elle varie donc entre $0{,}05$ et $0{,}18$ en valeur normalisee. La rotation
+automatique utilise $|\omega|=0{,}04$ et le recul utilise $v_y=-0{,}05$.
+
+Les decisions sont envoyees au maximum toutes les $0{,}15$ s. Cette limitation
+stabilise les commandes, reduit le trafic serie et laisse a la base mobile le
+temps de reagir entre deux corrections.
+
+\subsection{Communication entre l'IA et l'ESP32}
+
+La liaison utilise un protocole texte simple. Une commande de vitesse suit le
+format
+\begin{verbatim}
+v <vx> <vy> <omega>
+\end{verbatim}
+ou $v_x$ represente le deplacement lateral, $v_y$ l'avance ou le recul, et
+$\omega$ la rotation. Exemples de commandes automatiques :
+\begin{verbatim}
+v 0 0.180 0       avance
+v 0 -0.050 0      recul
+v 0 0 0.040       rotation a gauche
+v 0 0 -0.040      rotation a droite
+v 0 0 0           arret
+\end{verbatim}
+
+La presence d'une valeur decimale indique a l'ESP32 qu'il s'agit d'une
+commande normalisee provenant du suivi YOLO. Les commandes manuelles de
+l'interface utilisent des pourcentages entiers. L'ESP32 convertit ensuite
+$(v_x,v_y,\omega)$ en vitesses individuelles pour les quatre roues Mecanum.
+
+Lors de la connexion, l'application detecte automatiquement les ports USB
+compatibles avec les convertisseurs courants de l'ESP32, ouvre le port a
+115200 bauds et envoie \texttt{ping}. La connexion n'est validee qu'apres la
+reception de \texttt{[PONG]}.
+
+\subsection{Modes de fonctionnement et interface}
+
+L'interface graphique regroupe les fonctions suivantes :
+\begin{itemize}
+    \item connexion et deconnexion de l'ESP32 ;
+    \item demarrage et arret de la camera ;
+    \item activation du mode automatique ;
+    \item commandes manuelles avant, arriere, gauche, droite et arret ;
+    \item saisie directe des composantes $v_x$, $v_y$ et $\omega$ ;
+    \item bouton d'arret d'urgence ;
+    \item affichage du flux video annote ;
+    \item affichage du nombre d'objets et de la frequence d'affichage ;
+    \item liste des classes detectees recemment ;
+    \item affichage de l'etat courant du robot ;
+    \item moniteur des messages transmis et recus sur la liaison serie ;
+    \item journal des evenements, erreurs et changements de mode.
+\end{itemize}
+
+Le mode automatique ne peut etre active que si l'ESP32 est connecte. Son
+activation demarre la camera si necessaire et envoie d'abord une commande
+d'arret. Le retour au mode manuel provoque egalement un arret afin d'eviter la
+conservation d'une ancienne consigne autonome.
+
+\subsection{Mecanismes de securite}
+
+Plusieurs niveaux de securite sont implementes :
+\begin{itemize}
+    \item arret apres $0{,}5$ s sans cible en mode automatique ;
+    \item recul lent lorsqu'une cible franchit la distance minimale ;
+    \item arret si la distance de l'objet ne peut pas etre estimee ;
+    \item arret lors d'un changement de mode ou de l'arret de la camera ;
+    \item arret d'urgence disponible dans l'interface ;
+    \item arret des moteurs par l'ESP32 apres $1{,}2$ s sans nouvelle commande
+          serie ;
+    \item arret apres perte du signal de radiocommande pendant $150$ ms en
+          mode RC ;
+    \item limitation des vitesses et normalisation des quatre roues Mecanum ;
+    \item desactivation du mode automatique en cas d'erreur de liaison serie.
+\end{itemize}
+
+Le timeout de l'ESP32 constitue une securite independante du programme Python.
+Ainsi, si l'application se ferme, si le cable USB est debranche ou si le
+traitement IA se bloque, les moteurs sont automatiquement arretes.
+
+\subsection{Limites et ameliorations possibles}
+
+Le systeme actuel fournit une base fonctionnelle de poursuite visuelle, mais il
+presente plusieurs limites :
+\begin{itemize}
+    \item le fichier \texttt{yolov8n.pt} actuel ne detecte effectivement que
+          les personnes et les telephones filtres par l'application ;
+    \item l'estimation de distance depend fortement de la taille reelle de
+          l'objet et de la calibration du champ de vision ;
+    \item la selection par plus grande surface ne garantit pas la conservation
+          de la meme cible dans une scene contenant plusieurs objets ;
+    \item aucun identifiant de suivi temporel n'est actuellement attribue ;
+    \item le rover ne construit pas de carte et ne planifie pas de trajectoire ;
+    \item les objets non appris par YOLO ne sont pas consideres comme des
+          obstacles ;
+    \item la commande automatique utilise l'avance, le recul et la rotation,
+          mais n'exploite pas encore le deplacement lateral Mecanum.
+\end{itemize}
+
+Les ameliorations envisageables sont l'entrainement du modele personnalise sur
+les quatre classes, la calibration experimentale de la camera, l'utilisation
+d'un capteur de distance pour corriger l'estimation monoculaire, l'ajout d'un
+algorithme de suivi multi-objets, le choix manuel de la classe cible et
+l'integration d'une strategie d'evitement d'obstacles.
+
+\subsection{Synthese}
+
+La partie intelligence artificielle fournit au Mars Rover une boucle complete
+de perception et d'action. La camera observe l'environnement, YOLO localise les
+objets pertinents, le moteur de decision calcule la position de la cible, puis
+l'ESP32 execute les mouvements sur la base Mecanum. La separation entre calcul
+IA sur ordinateur et commande bas niveau sur microcontroleur permet de combiner
+la puissance du traitement visuel avec des mecanismes de securite locaux et
+reactifs.
